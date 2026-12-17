@@ -44,6 +44,39 @@ namespace OpenLR.Referenced.Codecs
         /// </summary>
         public static ReferencedLine Decode(LineLocation location, Coder coder)
         {
+            //1st attempt = exact library behaviour (keeps all previously working cases identical).
+            ReferencedLine result = null;
+            Exception firstError = null;
+            try
+            {
+                result = DecodeInternal(location, coder, useProjection: false);
+            }
+            catch (Exception e)
+            {
+                firstError = e;
+            }
+            if (result != null)
+            {
+                return result;
+            }
+            //2nd attempt = projection candidates on First/Last LRP (fixes LRPs that sit mid-edge).
+            try
+            {
+                result = DecodeInternal(location, coder, useProjection: true);
+            }
+            catch (Exception)
+            {
+                result = null;
+            }
+            if (result == null && firstError != null)
+            {
+                // nothing improved: surface the original library error, as before.
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+            return result;
+        }
+        private static ReferencedLine DecodeInternal(LineLocation location, Coder coder, bool useProjection)
+        {
             // get candidate vertices and edges.
             var candidates = new List<Itinero.Algorithms.Collections.SortedSet<CandidatePathSegment>>();
             var lrps = new List<LocationReferencePoint>();
@@ -94,6 +127,8 @@ namespace OpenLR.Referenced.Codecs
                 // find the best candidate route.
                 CandidateRoute best = null;
                 CandidatePathSegment bestSource = null;
+                CandidateRoute bestAny = null;                 //Best plausible route, ignoring threshold
+                CandidatePathSegment bestAnySource = null;
                 var targetIsLast = idx == lrps.Count - 2;
                 while (combinedScores.Count > 0)
                 {
@@ -139,6 +174,14 @@ namespace OpenLR.Referenced.Codecs
                     // add deviation-score.
                     candidate.Score = candidate.Score * deviation;
 
+                    // remember best route with a plausible length (used only if tolerant fallback is enabled).
+                    if (distance <= Math.Max(expectedDistance * TolerantMaxLengthFactor, expectedDistance + 200) &&
+                        (bestAny == null || candidate.Score.Value > bestAny.Score.Value))
+                    {
+                        bestAny = candidate;
+                        bestAnySource = combinedScore.Source;
+                    }
+
                     if (!((candidate.Score.Value / candidate.Score.Reference) > coder.Profile.ScoreThreshold))
                     {
                         continue;
@@ -169,6 +212,13 @@ namespace OpenLR.Referenced.Codecs
                         // stop search on a perfect scrore!
                         break;
                     }
+                }
+
+                // optional tolerant fallback when nothing passed the threshold.
+                if (best == null && EnableTolerantFallback && bestAny != null)
+                {
+                    best = bestAny;
+                    bestSource = bestAnySource;
                 }
 
                 // append the current best.
@@ -205,6 +255,106 @@ namespace OpenLR.Referenced.Codecs
             lineLocation.NegativeOffsetPercentage = location.NegativeOffsetPercentage ?? 0;
 
             return lineLocation;
+        }
+
+
+        // ---------------------------------------------------------------------------------------------
+        // additions
+        // ---------------------------------------------------------------------------------------------
+
+        /// <summary>Same as library default in CoderExtensions.FindCandidatesFor.</summary>
+        private const float MaxVertexDistance = 40f;
+
+        /// <summary>
+        /// When true: if no candidate route passes ScoreThreshold for a leg, accept the best existing route
+        /// whose length is plausible (≤ max(3 × DistanceToNext, DistanceToNext + 200 m)).
+        /// Off by default: raises success rate but may return slightly wrong geometry. Measure before enabling.
+        /// </summary>
+        private const bool EnableTolerantFallback = false;
+        private const float TolerantMaxLengthFactor = 3f;
+
+        /// <summary>
+        /// Library candidates (vertices within 40 m) PLUS projection candidates onto nearby edges.
+        /// </summary>
+        /// <remarks>
+        /// The library (CoderExtensions.FindCandidateLocationsFor) only projects the LRP onto an edge when
+        /// no vertex within 40 m scores ≥ min(2 × ScoreThreshold, 0.7). In NVDB-segmented RouterDbs an LRP can
+        /// sit mid-edge (segment boundary that moved between RouterDb builds), while vertices on a parallel
+        /// road 10–15 m away score ~0.65 and suppress the projection. The decoder is then left with
+        /// wrong-road candidates only, and every route gets distance-score 0 (e.g. CwPLhyrmIBZPAf/6/7kWAQ==).
+        /// OpenLR whitepaper, decoding step 3: "The direct search of lines using a projection point may also be
+        /// executed even if candidate nodes are found." — so we always add them.
+        /// </remarks>
+        private static Itinero.Algorithms.Collections.SortedSet<CandidatePathSegment> FindCandidatesWithProjection(
+            Coder coder, LocationReferencePoint lrp, bool forward, bool useProjection)
+        {
+            if (!useProjection)
+            {
+                // exact library behaviour.
+                return coder.FindCandidatesFor(lrp, forward);
+            }
+
+            Itinero.Algorithms.Collections.SortedSet<CandidatePathSegment> result;
+            try
+            {
+                result = coder.FindCandidatesFor(lrp, forward, MaxVertexDistance);
+            }
+            catch (Exception)
+            {
+                // library throws when nothing at all resolves; let projection try.
+                result = new Itinero.Algorithms.Collections.SortedSet<CandidatePathSegment>(
+                    new CandidateVertexEdgeComparer());
+            }
+
+            var lrpCoordinate = new Itinero.LocalGeo.Coordinate(
+                (float)lrp.Coordinate.Latitude, (float)lrp.Coordinate.Longitude);
+
+            List<RouterPoint> projections;
+            try
+            {
+                // OpenLR.Referenced.ItineroExtensions.ResolveMultiple (parent namespace, in scope).
+                projections = coder.Router.ResolveMultiple(new[] { coder.Profile.Profile },
+                    lrpCoordinate.Latitude, lrpCoordinate.Longitude, MaxVertexDistance);
+            }
+            catch (Exception)
+            {
+                return result;
+            }
+
+            foreach (var point in projections)
+            {
+                if (point.IsVertex())
+                {
+                    continue; // vertices are already covered by the library search.
+                }
+
+                var distance = Itinero.LocalGeo.Coordinate.DistanceEstimateInMeter(
+                    point.LocationOnNetwork(coder.Router.Db), lrpCoordinate);
+
+                // same scoring as the library uses for its own projection fallback.
+                var candidateLocation = new CandidateLocation
+                {
+                    Score = Score.New(Score.VERTEX_DISTANCE,
+                        $"The vertex score compare to max distance {MaxVertexDistance}",
+                        Math.Max(0, 1 - distance / MaxVertexDistance), 1),
+                    Location = point
+                };
+
+                try
+                {
+                    foreach (var segment in coder.FindCandidatePathSegmentsFor(candidateLocation, forward,
+                                 lrp.FormOfWay.Value, lrp.FuntionalRoadClass.Value, lrp.Bearing.Value))
+                    {
+                        result.Add(segment);
+                    }
+                }
+                catch (Exception)
+                {
+                    // library throws for degenerate projections; skip those.
+                }
+            }
+
+            return result;
         }
 
 
