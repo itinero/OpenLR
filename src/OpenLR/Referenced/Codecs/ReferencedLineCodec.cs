@@ -44,6 +44,39 @@ namespace OpenLR.Referenced.Codecs
         /// </summary>
         public static ReferencedLine Decode(LineLocation location, Coder coder)
         {
+            //1st attempt = exact library behaviour (keeps all previously working cases identical).
+            ReferencedLine result = null;
+            Exception firstError = null;
+            try
+            {
+                result = DecodeInternal(location, coder, useProjection: false);
+            }
+            catch (Exception e)
+            {
+                firstError = e;
+            }
+            if (result != null)
+            {
+                return result;
+            }
+            //2nd attempt = projection candidates on First/Last LRP (fixes LRPs that sit mid-edge).
+            try
+            {
+                result = DecodeInternal(location, coder, useProjection: true);
+            }
+            catch (Exception)
+            {
+                result = null;
+            }
+            if (result == null && firstError != null)
+            {
+                // nothing improved: surface the original library error, as before.
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+            return result;
+        }
+        private static ReferencedLine DecodeInternal(LineLocation location, Coder coder, bool useProjection)
+        {
             // get candidate vertices and edges.
             var candidates = new List<Itinero.Algorithms.Collections.SortedSet<CandidatePathSegment>>();
             var lrps = new List<LocationReferencePoint>();
