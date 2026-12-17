@@ -127,6 +127,8 @@ namespace OpenLR.Referenced.Codecs
                 // find the best candidate route.
                 CandidateRoute best = null;
                 CandidatePathSegment bestSource = null;
+                CandidateRoute bestAny = null;                 //Best plausible route, ignoring threshold
+                CandidatePathSegment bestAnySource = null;
                 var targetIsLast = idx == lrps.Count - 2;
                 while (combinedScores.Count > 0)
                 {
@@ -172,6 +174,14 @@ namespace OpenLR.Referenced.Codecs
                     // add deviation-score.
                     candidate.Score = candidate.Score * deviation;
 
+                    // remember best route with a plausible length (used only if tolerant fallback is enabled).
+                    if (distance <= Math.Max(expectedDistance * TolerantMaxLengthFactor, expectedDistance + 200) &&
+                        (bestAny == null || candidate.Score.Value > bestAny.Score.Value))
+                    {
+                        bestAny = candidate;
+                        bestAnySource = combinedScore.Source;
+                    }
+
                     if (!((candidate.Score.Value / candidate.Score.Reference) > coder.Profile.ScoreThreshold))
                     {
                         continue;
@@ -202,6 +212,13 @@ namespace OpenLR.Referenced.Codecs
                         // stop search on a perfect scrore!
                         break;
                     }
+                }
+
+                // optional tolerant fallback when nothing passed the threshold.
+                if (best == null && EnableTolerantFallback && bestAny != null)
+                {
+                    best = bestAny;
+                    bestSource = bestAnySource;
                 }
 
                 // append the current best.
