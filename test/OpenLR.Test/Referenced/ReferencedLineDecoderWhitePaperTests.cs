@@ -307,6 +307,88 @@ namespace OpenLR.Test.Referenced
 
         #endregion
 
+        #region Fix 4 - Step 5: node based arrival at an intermediate LRP projected mid-edge (U-turn)
+
+        /// <summary>
+        /// White Paper 12.1, Step 5: "The search is node based and will start at the start node of the first line
+        /// and will end at the end node of the last line." When an intermediate LRP is a projection point (Step 3)
+        /// its candidate line is the line it is projected onto, in the direction of the LRP bearing. The search
+        /// therefore ends at the start node of that line, which may be reached over the reverse of the same line
+        /// (a U-turn at the node, past the LRP and back).
+        ///
+        /// Network:
+        ///
+        ///                                                        Y
+        ///                                                        |
+        ///   A ---- S =================== M (700 m) =====LRP2===== E ---- X     (loop E-X-Y-E)
+        ///   LRP1   |                              (points west)
+        ///          Q  LRP3
+        ///
+        /// The location runs A -> S -> E, turns back at E and runs E -> LRP2 -> S -> Q. LRP2 lies mid-edge on M
+        /// (no node within 40 m) and points west, so its candidate line is E -> S. A strict edge-to-edge search
+        /// ending on E -> S cannot turn back at E and detours around the E-X-Y loop.
+        /// </summary>
+        [Test]
+        public void Decode_IntermediateLrpProjectedMidEdge_TurnsBackAtStartNodeOfItsLine()
+        {
+            var network = new SyntheticNetwork()
+                .Node("A", 51.000f, 3.996f)
+                .Node("S", 51.000f, 4.000f)
+                .Node("E", 51.000f, 4.010f)
+                .Node("Q", 50.999f, 4.000f)
+                .Node("X", 51.000f, 4.013f)
+                .Node("Y", 51.002f, 4.013f)
+                .Road("A", "S")
+                .Road("S", "E") // M: long line, LRP2 is projected onto it.
+                .Road("S", "Q")
+                .Road("E", "X") // loop that allows a (long) edge based turn-around.
+                .Road("X", "Y")
+                .Road("Y", "E")
+                .Build();
+
+            var a = network.Location("A");
+            var s = network.Location("S");
+            var e = network.Location("E");
+            var q = network.Location("Q");
+            var p2 = new Coordinate(51.000f, 4.007f); // on M, ~210 m west of E.
+
+            var location = new LineLocation()
+            {
+                First = Lrp(a, Bearing(a, s),
+                    Coordinate.DistanceEstimateInMeter(a, s) + Coordinate.DistanceEstimateInMeter(s, e) +
+                    Coordinate.DistanceEstimateInMeter(e, p2)),
+                Intermediate = new[]
+                {
+                    // LRP2 bearing points west, back towards S: the candidate line is E -> S.
+                    Lrp(p2, Bearing(p2, s),
+                        Coordinate.DistanceEstimateInMeter(p2, s) + Coordinate.DistanceEstimateInMeter(s, q))
+                },
+                Last = Lrp(q, Bearing(q, s), 0),
+                NegativeOffsetPercentage = 0,
+                PositiveOffsetPercentage = 0
+            };
+
+            var profile = new OsmCoderProfile { UseProjectionCandidates = true };
+            var decoded = ReferencedLineCodec.Decode(location, new Coder(network.Db, profile));
+
+            Assert.IsNotNull(decoded, "the U-turn at the start node of the projected LRP's line should be decodable.");
+            Assert.AreEqual(new[]
+            {
+                network.Vertex("A"), network.Vertex("S"), network.Vertex("E"), network.Vertex("S"), network.Vertex("Q")
+            }, decoded.Vertices, "the route turns back at E, no detour around the E-X-Y loop.");
+            Assert.AreEqual(new[]
+            {
+                network.Edge("A", "S"), network.Edge("S", "E"), network.Edge("E", "S"), network.Edge("S", "Q")
+            }, decoded.Edges);
+            AssertConnected(network, decoded);
+
+            var expected = Coordinate.DistanceEstimateInMeter(a, s) + 2 * Coordinate.DistanceEstimateInMeter(s, e) +
+                           Coordinate.DistanceEstimateInMeter(s, q);
+            Assert.AreEqual(expected, decoded.Length(network.Db), 5);
+        }
+
+        #endregion
+
         #region Helpers
 
         private static LocationReferencePoint Lrp(Coordinate coordinate, float bearing, float distanceToNext)
