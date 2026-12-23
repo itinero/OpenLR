@@ -281,7 +281,17 @@ namespace OpenLR.Referenced.Codecs
                 // node over any incoming line, including the reverse of the target line (a turn-back at the node).
                 // An edge based search that has to end on the target line forbids that turn-back, so route to every
                 // incoming line of the start node, keep the best and append the target line.
-                path = coder.FindRouteToNodeThenLine(weightHandler, directedEdgeFrom, to.Path, isFar);
+                path = coder.FindRouteToNodeThenLine(weightHandler, directedEdgeFrom, to.Path.From.Vertex, to.Path, isFar);
+            }
+            else if (!invertTargetEdge && !to.Location.IsVertex() && to.Path.From != null &&
+                     to.Path.Edge != from.Path.Edge)
+            {
+                // White Paper Step 5, same rule for an intermediate LRP projected onto the middle of a line: the
+                // target line is that line, so the node based search ends at its start node and then follows it to
+                // the projection point. This allows a turn-back at the start node (a U-turn around the LRP).
+                // When source and target lie on the same directed line the edge based search is kept.
+                path = coder.FindRouteToNodeThenLine(weightHandler, directedEdgeFrom,
+                    coder.StartVertexOf(to.Path.Edge), to.Path, isFar);
             }
             else
             {
@@ -356,13 +366,21 @@ namespace OpenLR.Referenced.Codecs
         }
 
         /// <summary>
-        /// Calculates the best route from the given directed edge to the start node of the given target line,
+        /// Returns the vertex the given directed edge starts at.
+        /// </summary>
+        private static uint StartVertexOf(this Coder coder, long directedEdge)
+        {
+            var edge = coder.Router.Db.Network.GetEdge((uint)(Math.Abs(directedEdge) - 1));
+            return directedEdge > 0 ? edge.From : edge.To;
+        }
+
+        /// <summary>
+        /// Calculates the best route from the given directed edge to the given start node of the target line,
         /// arriving over any incoming line, and appends the target line. Returns null when there is no route.
         /// </summary>
         private static EdgePath<float> FindRouteToNodeThenLine(this Coder coder, WeightHandler<float> weightHandler,
-            long directedEdgeFrom, EdgePath<float> targetLine, bool isFar)
+            long directedEdgeFrom, uint node, EdgePath<float> targetLine, bool isFar)
         {
-            var node = targetLine.From.Vertex;
             var getFactor = coder.Router.GetDefaultGetFactor(coder.Profile.Profile);
 
             EdgePath<float> best = null;
