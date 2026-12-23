@@ -86,6 +86,13 @@ namespace OpenLR
         public float MaxResolveDistance { get; set; } = 200;
 
         /// <summary>
+        /// Gets or sets whether the decoder also projects the LRP coordinate onto nearby lines when candidate nodes
+        /// are found (White Paper 12.1, Step 3: "The direct search of lines using a projection point may also be
+        /// executed even if candidate nodes are found."). Default false keeps the original behaviour.
+        /// </summary>
+        public bool UseProjectionCandidates { get; set; } = false;
+
+        /// <summary>
         /// Gets the maximum search (time or distance depending on used profile).
         /// </summary>
         public float MaxSearch
@@ -148,6 +155,16 @@ namespace OpenLR
                 return MatchScoring.MatchAndScore(frc, fow, actualFrc, actualFow);
             }
             return 0;
+        }
+
+        /// <summary>
+        /// Matches nwb/fow using the edge profile and the edge meta data (White Paper 12.1, Step 3 and 4: rate the
+        /// candidate line by functional road class and form of way). Networks that keep FRC/FoW in the meta data
+        /// can override this. The default ignores the meta data and calls <see cref="Match(IAttributeCollection, FormOfWay, FunctionalRoadClass)"/>.
+        /// </summary>
+        public virtual float Match(IAttributeCollection attributes, IAttributeCollection metaAttributes, FormOfWay fow, FunctionalRoadClass frc)
+        {
+            return this.Match(attributes, fow, frc);
         }
 
         /// <summary>

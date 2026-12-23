@@ -110,13 +110,26 @@ namespace OpenLR.Referenced.Codecs
 
                     // verify bearing by adding it to the score.
 
-
                     if (candidate.Route == null)
                     {
                         continue;
                     }
-                    // calculate bearing and compare with reference bearing.
 
+                    if (idx > 0 && candidate.Route.Vertices[0] == Itinero.Constants.NO_VERTEX)
+                    {
+                        // the source is a projection point of an intermediate LRP. The previous segment ends at the
+                        // vertex where the first line of this segment starts, keep that vertex so both segments share it.
+                        candidate.Route.Vertices[0] = StartVertex(coder, candidate.Route.Edges[0]);
+                    }
+
+                    if (!targetIsLast && !JoinsNext(candidate.Route, lineLocationSegments[0]))
+                    {
+                        // White Paper Step 5 and 7: the shortest-paths have to be concatenated,
+                        // try a different pair of candidate lines when they cannot be.
+                        continue;
+                    }
+
+                    // calculate bearing and compare with reference bearing.
 
                     // calculate distance and compare with distancetonext.
                     var distance = candidate.Route.GetCoordinates(coder.Router.Db).Length();
@@ -207,6 +220,24 @@ namespace OpenLR.Referenced.Codecs
             return lineLocation;
         }
 
+        /// <summary>
+        /// Returns the vertex the given directed edge starts at.
+        /// </summary>
+        private static uint StartVertex(Coder coder, long directedEdge)
+        {
+            var edge = coder.Router.Db.Network.GetEdge((uint)(Math.Abs(directedEdge) - 1));
+            return directedEdge > 0 ? edge.From : edge.To;
+        }
+
+        /// <summary>
+        /// Returns true if the route, once its last line is stripped, ends at the vertex the next segment starts at.
+        /// </summary>
+        private static bool JoinsNext(ReferencedLine route, ReferencedLine next)
+        {
+            return route.Vertices.Length >= 2 &&
+                   route.Vertices[route.Vertices.Length - 2] != Itinero.Constants.NO_VERTEX &&
+                   route.Vertices[route.Vertices.Length - 2] == next.Vertices[0];
+        }
 
         /// <summary>
         /// Encodes the given location.

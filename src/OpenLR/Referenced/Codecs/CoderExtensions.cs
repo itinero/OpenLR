@@ -104,6 +104,15 @@ namespace OpenLR.Referenced.Codecs
                 }
             }
 
+            if (coder.Profile.UseProjectionCandidates)
+            { // White Paper Step 3: projection points may be used even if candidate nodes are found.
+                scoredCandidates.AddRange(coder.FindProjectionCandidatesFor(lrpCoordinate, maxVertexDistanceInMeter));
+                if (scoredCandidates.Count > 0)
+                {
+                    return scoredCandidates;
+                }
+            }
+
             var candidatesQualityOK = false;
             foreach(var candidate in scoredCandidates)
             {
@@ -136,6 +145,32 @@ namespace OpenLR.Referenced.Codecs
         }
         
         /// <summary>
+        /// Projects the LRP coordinate onto the lines within the given distance (White Paper Step 2 and 3).
+        /// Projections that fall on a vertex are skipped, the vertex is already a candidate node.
+        /// </summary>
+        private static IEnumerable<CandidateLocation> FindProjectionCandidatesFor(this Coder coder,
+            Itinero.LocalGeo.Coordinate lrpCoordinate, float maxDistanceInMeter)
+        {
+            var routerPoints = coder.Router.ResolveMultiple(new Itinero.Profiles.Profile[] { coder.Profile.Profile },
+                lrpCoordinate.Latitude, lrpCoordinate.Longitude, maxDistanceInMeter);
+            foreach (var routerPoint in routerPoints)
+            {
+                if (routerPoint.IsVertex())
+                {
+                    continue;
+                }
+
+                var distance = Itinero.LocalGeo.Coordinate.DistanceEstimateInMeter(routerPoint.LocationOnNetwork(coder.Router.Db), lrpCoordinate);
+                yield return new CandidateLocation()
+                {
+                    Score = Score.New(Score.VERTEX_DISTANCE, $"The projection score compare to max distance {maxDistanceInMeter}",
+                        (float)System.Math.Max(0, (1.0 - (distance / maxDistanceInMeter))), 1),
+                    Location = routerPoint
+                };
+            }
+        }
+
+        /// <summary>
         /// Finds candidate edges starting at a given vertex matching a given fow and frc.
         /// </summary>
         public static IEnumerable<CandidatePathSegment> FindCandidatePathSegmentsFor(this Coder coder, CandidateLocation location, bool forward, FormOfWay fow, FunctionalRoadClass frc, 
@@ -158,7 +193,7 @@ namespace OpenLR.Referenced.Codecs
                     {
                         var edgeProfile = coder.Router.Db.EdgeProfiles.Get(edge.Data.Profile);
                         var matchScore = Score.New(Score.MATCH_ARC, "Metric indicating a match with fow, frc etc...",
-                            profile.Match(edgeProfile, fow, frc), 2);
+                            profile.Match(edgeProfile, coder.Router.Db.EdgeMeta.Get(edge.Data.MetaId), fow, frc), 2);
                         if (matchScore.Value > 0)
                         { // ok, there is a match.
                           // check bearing.
@@ -193,7 +228,7 @@ namespace OpenLR.Referenced.Codecs
                     var edgeProfile = coder.Router.Db.EdgeProfiles.Get(edge.Data.Profile);
 
                     var matchScore = Score.New(Score.MATCH_ARC, "Metric indicating a match with fow, frc etc...",
-                        profile.Match(edgeProfile, fow, frc), 2);
+                        profile.Match(edgeProfile, coder.Router.Db.EdgeMeta.Get(edge.Data.MetaId), fow, frc), 2);
                     if (matchScore.Value > 0)
                     { // ok, there is a match.
                       // check bearing.
@@ -234,29 +269,37 @@ namespace OpenLR.Referenced.Codecs
                 directedEdgeTo = -directedEdgeTo;
             }
 
-            // TODO: probably the bug is one-edge routes.
-            var path = coder.Router.TryCalculateRaw(coder.Profile.Profile, weightHandler,
-                directedEdgeFrom, directedEdgeTo, coder.Profile.RoutingSettings);
-            if (Itinero.LocalGeo.Coordinate.DistanceEstimateInMeter(from.Location.Location(), to.Location.Location()) > coder.Profile.MaxSearch / 2)
+            var isFar = Itinero.LocalGeo.Coordinate.DistanceEstimateInMeter(from.Location.Location(), to.Location.Location()) > coder.Profile.MaxSearch / 2;
+
+            EdgePath<float> path;
+            if (!invertTargetEdge && to.Location.IsVertex() && to.Path.From != null &&
+                to.Path.From.Vertex != Itinero.Constants.NO_VERTEX)
             {
-                try
-                {
-                    coder.Profile.RoutingSettings.SetMaxSearch(coder.Profile.Profile.FullName, coder.Profile.MaxSearch * 4);
-                    path = coder.Router.TryCalculateRaw(coder.Profile.Profile, weightHandler,
-                        directedEdgeFrom, directedEdgeTo, coder.Profile.RoutingSettings);
-                }
-                catch
-                {
-                    throw;
-                }
-                finally
-                {
-                    coder.Profile.RoutingSettings.SetMaxSearch(coder.Profile.Profile.FullName, coder.Profile.MaxSearch);
-                }
+                // White Paper Step 5: "The search is node based and will start at the start node of the first line
+                // and will end at the end node of the last line."
+                // The target line is an outgoing line of an intermediate LRP. A node based search may reach its start
+                // node over any incoming line, including the reverse of the target line (a turn-back at the node).
+                // An edge based search that has to end on the target line forbids that turn-back, so route to every
+                // incoming line of the start node, keep the best and append the target line.
+                path = coder.FindRouteToNodeThenLine(weightHandler, directedEdgeFrom, to.Path.From.Vertex, to.Path, isFar);
+            }
+            else if (!invertTargetEdge && !to.Location.IsVertex() && to.Path.From != null &&
+                     to.Path.Edge != from.Path.Edge)
+            {
+                // White Paper Step 5, same rule for an intermediate LRP projected onto the middle of a line: the
+                // target line is that line, so the node based search ends at its start node and then follows it to
+                // the projection point. This allows a turn-back at the start node (a U-turn around the LRP).
+                // When source and target lie on the same directed line the edge based search is kept.
+                path = coder.FindRouteToNodeThenLine(weightHandler, directedEdgeFrom,
+                    coder.StartVertexOf(to.Path.Edge), to.Path, isFar);
+            }
+            else
+            {
+                path = coder.TryCalculateRaw(weightHandler, directedEdgeFrom, directedEdgeTo, isFar);
             }
 
             // if no route is found, score is 0.
-            if (path.IsError)
+            if (path == null)
             {
                 return new CandidateRoute()
                 {
@@ -265,7 +308,7 @@ namespace OpenLR.Referenced.Codecs
                 };
             }
 
-            var pathAsList = path.Value.ToList();
+            var pathAsList = path.ToList();
             var edges = new List<long>();
             var vertices = new List<uint>();
             for(var i = 0; i < pathAsList.Count; i++)
@@ -320,6 +363,79 @@ namespace OpenLR.Referenced.Codecs
                 },
                 Score = Score.New(Score.CANDIDATE_ROUTE, "Candidate route quality.", 1, 1)
             };
+        }
+
+        /// <summary>
+        /// Returns the vertex the given directed edge starts at.
+        /// </summary>
+        private static uint StartVertexOf(this Coder coder, long directedEdge)
+        {
+            var edge = coder.Router.Db.Network.GetEdge((uint)(Math.Abs(directedEdge) - 1));
+            return directedEdge > 0 ? edge.From : edge.To;
+        }
+
+        /// <summary>
+        /// Calculates the best route from the given directed edge to the given start node of the target line,
+        /// arriving over any incoming line, and appends the target line. Returns null when there is no route.
+        /// </summary>
+        private static EdgePath<float> FindRouteToNodeThenLine(this Coder coder, WeightHandler<float> weightHandler,
+            long directedEdgeFrom, uint node, EdgePath<float> targetLine, bool isFar)
+        {
+            var getFactor = coder.Router.GetDefaultGetFactor(coder.Profile.Profile);
+
+            EdgePath<float> best = null;
+            var edgeEnumerator = coder.Router.Db.Network.GetEdgeEnumerator(node);
+            foreach (var edge in edgeEnumerator)
+            {
+                // only lines that can be traversed towards the node.
+                var factor = getFactor(edge.Data.Profile);
+                if (factor.Value <= 0 ||
+                    !(factor.Direction == 0 || (factor.Direction == 1) == edge.DataInverted))
+                {
+                    continue;
+                }
+
+                var incoming = -edge.IdDirected();
+                var path = coder.TryCalculateRaw(weightHandler, directedEdgeFrom, incoming, isFar);
+                if (path != null && (best == null || path.Weight < best.Weight))
+                {
+                    best = path;
+                }
+            }
+
+            if (best == null)
+            {
+                return null;
+            }
+
+            return new EdgePath<float>(targetLine.Vertex, best.Weight + targetLine.Weight, targetLine.Edge, best);
+        }
+
+        /// <summary>
+        /// Calculates a route between two directed edges. Returns null when there is no route.
+        /// </summary>
+        private static EdgePath<float> TryCalculateRaw(this Coder coder, WeightHandler<float> weightHandler,
+            long directedEdgeFrom, long directedEdgeTo, bool isFar)
+        {
+            if (!isFar)
+            {
+                var result = coder.Router.TryCalculateRaw(coder.Profile.Profile, weightHandler,
+                    directedEdgeFrom, directedEdgeTo, coder.Profile.RoutingSettings);
+                return result.IsError ? null : result.Value;
+            }
+
+            // the points are far apart, extend the search.
+            try
+            {
+                coder.Profile.RoutingSettings.SetMaxSearch(coder.Profile.Profile.FullName, coder.Profile.MaxSearch * 4);
+                var result = coder.Router.TryCalculateRaw(coder.Profile.Profile, weightHandler,
+                    directedEdgeFrom, directedEdgeTo, coder.Profile.RoutingSettings);
+                return result.IsError ? null : result.Value;
+            }
+            finally
+            {
+                coder.Profile.RoutingSettings.SetMaxSearch(coder.Profile.Profile.FullName, coder.Profile.MaxSearch);
+            }
         }
     }
 }
